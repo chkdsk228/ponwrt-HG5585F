@@ -58,17 +58,22 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk \
-            gettext git g++-multilib gcc-multilib gperf help2man intltool \
-            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
-            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
-            libtool libyaml-dev lld llvm ninja-build p7zip-full pahole patch pkgconf \
-            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
-            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
-            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+          for attempt in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=5 && \
+            sudo apt-get install -y --no-install-recommends --fix-missing -o Acquire::Retries=5 \
+              asciidoc autoconf automake autopoint binutils bison build-essential \
+              bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk \
+              gettext git g++-multilib gcc-multilib gperf help2man intltool \
+              libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+              libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+              libtool libyaml-dev lld llvm ninja-build p7zip-full pahole patch pkgconf \
+              python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+              qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+              uglifyjs unzip wget xmlto xxd zlib1g-dev zstd && exit 0
+            echo "apt-get attempt $attempt failed, retrying..." >&2
+            sleep 5
+          done
+          exit 1
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -173,29 +178,43 @@ jobs:
 
       - name: Generate release tag
         id: tag
-        if: github.event.inputs.upload_release != 'false'
+        if: github.ref == 'refs/heads/master' && github.event.inputs.upload_release != 'false'
         run: |
-          # chkdsk228 定制：tag 与固件命名统一用北京时间编译时间戳
-          echo "release_tag=v${FW_STAMP}" >> $GITHUB_OUTPUT
+          # chkdsk228 定制：tag 与固件命名统一用北京时间编译时间戳（精确到秒）
+          TS="${FW_STAMP}"
+          TAG="v${TS}"
+          echo "release_tag=${TAG}" >> $GITHUB_OUTPUT
+          echo "release_name=PonWrt HG5585F & ZN504XG-D 聚合增强固件 [Wi-Fi WED/NPU] (${TAG})" >> $GITHUB_OUTPUT
+          cat << 'RN_EOF' > release_notes.md
+          ## 相比上一版（v2026.12.01-1703）的更新说明
+
+          > [!NOTE]
+          > 本版本保持 **WED v1 TX + MT7916 98K NPU RX（双核快路径）+ `honk-core`** 全开，仅包含实机压测验证过的运行时调优与 LuCI 显示修正。
+          > 如需排障或 A/B 对比，仍可通过 `/etc/modules.d/mt7915e` 免重刷调整 `npu_enable=0`、`npu_fast_flag=0` 或 `wed_red_enable=0`。
+
+          ### 1. 修复 5GHz NPU RX 与 `mt76-tx` 撞核 CPU3（`/usr/libexec/ponwrt-net-tuning.sh`）
+          - 上一版将 5GHz `mt7915-npu-rx` 硬中断绑在 CPU3，与 `mt7916-cpu-affinity.sh` 固定在 CPU3 的 `mt76-tx` 发包线程争抢，导致路由器本机 5GHz 下载被压在约 `491 Mbps`。
+          - 重新排布为四核零冲突：`CPU0`（`mt7915e`/WED1 + 2.4G NPU RX + PON）、`CPU1`（`airoha_eth.0` + `airoha_eth.4`）、`CPU2`（5GHz NPU RX 独占）、`CPU3`（`mt76-tx` 独占）。
+          - 实测（5 流 iperf3，同位置）：路由器本机 5GHz 下载 `491` → `988~1046 Mbps`。
+
+          ### 2. 仅为 `phy1-ap0` 开启 RPS/RFS
+          - 98K NPU 回送给系统处理的 5GHz 软转发包（去本机、代理接管等）由 CPU2 单核收包，改为对 `phy1-ap0` 设置 `rps_cpus=3`、`rps_flow_cnt=4096`，并将 `net.core.rps_sock_flow_entries` 设为 `4096`，分摊到 CPU0/CPU1；其余接口仍保持 `rps_cpus=0`，不影响 PPE/WED 硬件转发路径。
+          - 实测：路由器本机 5GHz 上传 `338` → `558 Mbps`。
+
+          ### 3. 修正 LuCI「CDM4 / WDMA 丢包」误报（`luci-app-airoha-npu`）
+          - 98K NPU 运行时，未命中 PPE 硬件流表的 Wi-Fi 上行包由 NPU 直接交给系统，FE 同时在 PSE P7 (CDM4) 释放查表副本并累加 `0x1fb5013c`。该计数与 Wi-Fi 接口 `rx_packets` 一一对应，属于正常回送，并非丢包。
+          - 状态页改为将其显示为灰色的「NPU 回送」，真实丢包改为取自 `npu_rx` 的描述符错误/分配失败/短帧计数与 Wi-Fi 接口 `rx_dropped`/`tx_dropped`，仅在大于 0 时以红色「丢包」显示；NPU 未启用时保持原有 P7 丢包显示。
+          RN_EOF
+          sed -i 's/^          //' release_notes.md
 
       - name: Upload firmware to GitHub Release
         uses: softprops/action-gh-release@v2
-        if: github.event.inputs.upload_release != 'false'
+        if: github.ref == 'refs/heads/master' && github.event.inputs.upload_release != 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
-          name: PonWrt ZN504XG-D & HG5585F 聚合增强固件 (${{ steps.tag.outputs.release_tag }})
-          body: |
-            ## 相比上一版（v2026.11.22-1128）的功能变化
-
-            ### 1. 内核与底层修复
-            - **加固 AN7581 桥接硬件流卸载（`932`）**：改用 RCU 无锁 `dev_fill_forward_path()` 解析桥接从口，消除 `ASSERT_RTNL` 竞态隐患。
-            - **修复 NPU 邮箱门铃写序竞态（`995`）**：修正 `MBQ0_CTRL(3)` 与门铃 `CTRL(2)` 写序并补充 DMA 内存屏障，消除偶发 `-ETIMEDOUT`。
-            - **修复多机型构建 `DEVICE_DTS_EXTRA` 泄漏**：清理 `include/image.mk` 变量初始化与导出。
-
-            ### 2. 网络、内存与 Honk/PPE 协同优化
-            - **单一权威网络与内存调优**：整合原 4 份冲突 sysctl 与分散热插拔脚本，统一收敛为 `/etc/sysctl.d/99-ponwrt-optimized.conf` 与 `/usr/libexec/ponwrt-net-tuning.sh`（有线/PON 硬中断与 RPS 迁至 CPU1–3、无线免 RPS 保留 CPU0 亲和、`fq_codel + bbr`、`nf_conntrack_acct=0`、`vm.swappiness=60` 配合 `zram-swap (lzo-rle)`）。
-            - **新增 Honk eBPF 与硬件 PPE 精确共存门控**：内置 `/usr/libexec/honk-ppe-gate.sh` 并接入 `firewall4` 与 `honk` 启停钩子，仅放行直连标记流进硬件 PPE，同时将 `honk` cgroup 内存护栏放宽至 `128 MiB high / 160 MiB max`。
-            - **默认网络配置收敛**：默认关闭 `fullcone` 以提升与 `honk + flow_offloading_hw` 协同稳定性，无线默认启用 802.11k/v 漫游参数与降噪日志，并将新调优脚本纳入 `/etc/sysupgrade.conf` 升级保护。
+          name: ${{ steps.tag.outputs.release_name }}
+          prerelease: false
+          body_path: release_notes.md
           files: output/*
